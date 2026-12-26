@@ -4696,4 +4696,764 @@
         ctx.rotate(p.yaw);
 
         const shapes = MapSystem.getMinimapShapes();
-        
+                for (let i = 0; i < shapes.length; i++) {
+          const s = shapes[i];
+          const rx = (s.x - p.pos.x - s.w * 0.5) * scale;
+          const ry = (s.z - p.pos.z - s.d * 0.5) * scale;
+          const rw = s.w * scale;
+          const rd = s.d * scale;
+          if (rx + rw < -half || rx > half || ry + rd < -half || ry > half) continue;
+
+          if (s.type === 'deck' || s.type === 'ramp') {
+            ctx.fillStyle = 'rgba(56, 189, 248, 0.24)';
+          } else if (s.type === 'ammo') {
+            ctx.fillStyle = 'rgba(16, 185, 129, 0.85)';
+          } else if (s.type === 'cover') {
+            ctx.fillStyle = 'rgba(148, 163, 184, 0.42)';
+          } else {
+            ctx.fillStyle = 'rgba(203, 213, 225, 0.52)';
+          }
+          ctx.fillRect(rx, ry, rw, rd);
+        }
+
+        // Enemy blips (visible, nearby, or recently firing)
+        const bots = AISystem.getActiveBots();
+        for (let i = 0; i < bots.length; i++) {
+          const b = bots[i];
+          if (!b.alive) continue;
+          const dx = b.pos.x - p.pos.x;
+          const dz = b.pos.z - p.pos.z;
+          const dist = Math.hypot(dx, dz);
+          const recentlyFired = (state.time - b.lastFiredTime) < 2.6;
+          if (!b.seesPlayer && !recentlyFired && dist > 13) continue;
+
+          const bx = dx * scale;
+          const by = dz * scale;
+          if (bx * bx + by * by > (half - 5) * (half - 5)) continue;
+
+          ctx.fillStyle = recentlyFired ? '#ff3b1f' : '#fb923c';
+          ctx.beginPath();
+          ctx.arc(bx, by, recentlyFired ? 3.8 : 3.0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+
+        // Player FOV cone & center chevron
+        ctx.save();
+        ctx.translate(half, half);
+        ctx.fillStyle = 'rgba(34, 211, 238, 0.16)';
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.arc(0, 0, 34, -Math.PI * 0.72, -Math.PI * 0.28);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.fillStyle = '#22d3ee';
+        ctx.beginPath();
+        ctx.moveTo(0, -6);
+        ctx.lineTo(4.5, 5);
+        ctx.lineTo(0, 2.5);
+        ctx.lineTo(-4.5, 5);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+
+      function updateCompass(yaw) {
+        const heading = ((-yaw % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+        const pxOffset = 340 + (heading / (Math.PI * 2)) * 320;
+        dom.compassTrack.style.transform = `translate3d(${-pxOffset.toFixed(1)}px, 0, 0)`;
+      }
+
+      function updateCrosshair(gap, opacity, locked) {
+        dom.crosshair.style.setProperty('--ch-gap', `${gap.toFixed(1)}px`);
+        dom.crosshair.style.opacity = Math.max(0, Math.min(1, opacity)).toFixed(2);
+        dom.crosshair.classList.toggle('locked', locked);
+      }
+
+      function flashHitmarker(isHeadshot, isKill) {
+        dom.hitmarker.classList.remove('show', 'headshot', 'kill');
+        void dom.hitmarker.offsetWidth;
+        dom.hitmarker.classList.add('show');
+        if (isHeadshot) dom.hitmarker.classList.add('headshot');
+        if (isKill) dom.hitmarker.classList.add('kill');
+        clearTimeout(hitmarkerTimeout);
+        hitmarkerTimeout = setTimeout(() => {
+          dom.hitmarker.classList.remove('show', 'headshot', 'kill');
+        }, isKill ? 170 : 105);
+      }
+
+      function updateReloadRing(visible, progress) {
+        dom.reloadRingWrap.classList.toggle('visible', visible);
+        if (visible) {
+          const offset = CIRCUMFERENCE * (1 - Math.max(0, Math.min(1, progress)));
+          dom.reloadRingProgress.style.strokeDashoffset = offset.toFixed(2);
+        }
+      }
+
+      function showToast(msg, duration = 1400, isGold = false) {
+        dom.toast.textContent = msg;
+        dom.toast.classList.toggle('gold', isGold);
+        dom.toast.classList.add('visible');
+        clearTimeout(toastTimeout);
+        toastTimeout = setTimeout(() => dom.toast.classList.remove('visible'), duration);
+      }
+
+      function updateStance(p) {
+        const stance = p.sliding ? 'SLIDE' : (p.crouching ? 'CROUCH' : (p.sprinting ? 'SPRINT' : 'STAND'));
+        dom.stanceReadout.textContent = stance;
+        dom.crouchLbl.textContent = (p.sprinting && p.grounded && !p.sliding) ? 'SLIDE' : 'CROUCH';
+        dom.speedVignette.style.opacity = (p.sliding ? 0.9 : (p.sprinting ? 0.45 : 0)).toFixed(2);
+      }
+
+      function updateFps(fps) {
+        dom.fpsBadge.textContent = `${Math.round(fps)} FPS`;
+      }
+
+      return {
+        init,
+        updateAmmo,
+        updateHealth,
+        updateScoreboard,
+        pushKillFeed,
+        addDamageDirection,
+        clearDamageIndicators,
+        updateDamageVisuals,
+        updateMinimap,
+        updateCompass,
+        updateCrosshair,
+        flashHitmarker,
+        updateReloadRing,
+        showToast,
+        updateStance,
+        updateFps
+      };
+    })();
+
+    // === AUDIO ===
+    // Procedural Web Audio API Combat Sound Engine (Unlocked on Deploy)
+    const AudioSystem = (() => {
+      let ctx = null;
+      let masterGain = null;
+      let noiseBuffer = null;
+      let muted = false;
+
+      function ensureContext() {
+        if (!ctx) {
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          if (!AudioCtx) return false;
+          ctx = new AudioCtx();
+          masterGain = ctx.createGain();
+          masterGain.gain.value = muted ? 0 : 0.62;
+          masterGain.connect(ctx.destination);
+
+          // Pre-build reusable 1s white noise buffer
+          const len = ctx.sampleRate;
+          noiseBuffer = ctx.createBuffer(1, len, ctx.sampleRate);
+          const data = noiseBuffer.getChannelData(0);
+          for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+        }
+        if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+        return true;
+      }
+
+      function playNoise(duration, filterType, freq, q, gainVal, delay = 0) {
+        if (!ctx || muted) return;
+        const now = ctx.currentTime + delay;
+        const src = ctx.createBufferSource();
+        src.buffer = noiseBuffer;
+        const filter = ctx.createBiquadFilter();
+        filter.type = filterType;
+        filter.frequency.setValueAtTime(freq, now);
+        filter.Q.value = q;
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(gainVal, now);
+        g.gain.exponentialRampToValueAtTime(0.001, now + duration);
+        src.connect(filter).connect(g).connect(masterGain);
+        src.start(now);
+        src.stop(now + duration + 0.02);
+      }
+
+      function playTone(type, startFreq, endFreq, duration, gainVal, delay = 0) {
+        if (!ctx || muted) return;
+        const now = ctx.currentTime + delay;
+        const osc = ctx.createOscillator();
+        osc.type = type;
+        osc.frequency.setValueAtTime(startFreq, now);
+        osc.frequency.exponentialRampToValueAtTime(Math.max(20, endFreq), now + duration);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(gainVal, now);
+        g.gain.exponentialRampToValueAtTime(0.001, now + duration);
+        osc.connect(g).connect(masterGain);
+        osc.start(now);
+        osc.stop(now + duration + 0.02);
+      }
+
+      return {
+        unlock: ensureContext,
+        toggleMute() {
+          muted = !muted;
+          if (masterGain && ctx) masterGain.gain.setValueAtTime(muted ? 0 : 0.62, ctx.currentTime);
+          return muted;
+        },
+        playGunshot() {
+          if (!ctx || muted) return;
+          playNoise(0.11, 'bandpass', 1450 + Math.random() * 250, 0.8, 0.42);
+          playNoise(0.055, 'highpass', 2400, 0.7, 0.22);
+          playTone('triangle', 175, 48, 0.085, 0.48);
+        },
+        playEnemyGunshot(dist) {
+          if (!ctx || muted) return;
+          const atten = Math.max(0.05, 1 - dist / 46);
+          playNoise(0.09, 'bandpass', 950, 1.1, 0.26 * atten);
+          playTone('sawtooth', 135, 52, 0.07, 0.16 * atten);
+        },
+        playDryFire() {
+          playTone('square', 920, 420, 0.03, 0.12);
+        },
+        playReloadStage(stage) {
+          if (stage === 0) playTone('triangle', 380, 220, 0.06, 0.16);
+          else if (stage === 1) playNoise(0.08, 'bandpass', 1100, 2.0, 0.14);
+          else if (stage === 2) playTone('square', 280, 520, 0.06, 0.18);
+          else if (stage === 3) {
+            playNoise(0.06, 'highpass', 1800, 1.4, 0.18);
+            playTone('triangle', 540, 310, 0.07, 0.18, 0.04);
+          }
+        },
+        playHitmarker(headshot, killed) {
+          playTone('triangle', headshot ? 1850 : 1250, headshot ? 980 : 620, 0.055, 0.28);
+          if (headshot) playTone('sine', 2400, 1950, 0.085, 0.24, 0.015);
+          if (killed) playTone('sine', 520, 880, 0.11, 0.22, 0.045);
+        },
+        playBulletImpact() {
+          playNoise(0.05, 'bandpass', 2200, 1.5, 0.1);
+        },
+        playFootstep(sprinting) {
+          playNoise(0.05, 'lowpass', sprinting ? 460 : 320, 0.8, sprinting ? 0.15 : 0.09);
+        },
+        playJump() {
+          playTone('sine', 120, 210, 0.09, 0.12);
+        },
+        playLand() {
+          playNoise(0.08, 'lowpass', 280, 0.9, 0.2);
+          playTone('sine', 95, 42, 0.09, 0.18);
+        },
+        playSlide() {
+          playNoise(0.32, 'bandpass', 720, 0.9, 0.18);
+        },
+        playResupply() {
+          playTone('sine', 520, 780, 0.09, 0.2);
+          playTone('sine', 780, 1040, 0.11, 0.2, 0.08);
+        },
+        playPlayerDamage() {
+          playNoise(0.11, 'lowpass', 600, 0.7, 0.34);
+          playTone('sawtooth', 125, 58, 0.12, 0.26);
+        },
+        playPlayerDeath() {
+          playTone('sawtooth', 180, 42, 0.45, 0.32);
+          playNoise(0.35, 'lowpass', 420, 0.8, 0.28);
+        }
+      };
+    })();
+
+    // === LOOP ===
+    // Renderer Bootstrap, Player Movement/Combat Flow, Quick Settings Wiring & 60 FPS Main Loop
+    (() => {
+      const $ = (id) => document.getElementById(id);
+
+      const ui = {
+        canvas: $('game-canvas'),
+        hudLayer: $('hud-layer'),
+        leftZone: $('touch-left-zone'),
+        rightZone: $('touch-right-zone'),
+        joyBase: $('joystick-base'),
+        joyKnob: $('joystick-knob'),
+        btnFire: $('btn-fire'),
+        btnAds: $('btn-ads'),
+        btnJump: $('btn-jump'),
+        btnCrouch: $('btn-crouch'),
+        crouchLbl: $('crouch-lbl'),
+        btnReload: $('btn-reload'),
+        btnSwap: $('btn-swap'),
+        desktopHint: $('desktop-hint'),
+        minimapCanvas: $('minimap-canvas'),
+        compassTrack: $('compass-track'),
+        damageDirLayer: $('damage-dir-layer'),
+        ammoMag: $('ammo-mag'),
+        ammoReserve: $('ammo-reserve'),
+        ammoBarFill: $('ammo-bar-fill'),
+        hpValue: $('hp-value'),
+        hpBarFill: $('hp-bar-fill'),
+        hpCross: $('hp-cross'),
+        hudKills: $('hud-kills'),
+        hudScore: $('hud-score'),
+        hudStreak: $('hud-streak'),
+        killFeed: $('kill-feed'),
+        damageVignette: $('damage-vignette'),
+        speedVignette: $('speed-vignette'),
+        toast: $('hud-toast'),
+        reloadRingWrap: $('reload-ring-wrap'),
+        reloadRingProgress: $('reload-ring-progress'),
+        crosshair: $('crosshair'),
+        hitmarker: $('hitmarker'),
+        stanceReadout: $('stance-readout'),
+        fpsBadge: $('fps-badge'),
+        startOverlay: $('start-overlay'),
+        deathOverlay: $('death-overlay'),
+        deathKillerText: $('death-killer-text'),
+        deathKills: $('death-kills'),
+        deathHeadshots: $('death-headshots'),
+        deathBestStreak: $('death-best-streak'),
+        respawnTimerFill: $('respawn-timer-fill'),
+        btnDeploy: $('btn-deploy'),
+        btnRestartMenu: $('btn-restart-menu'),
+        btnRespawn: $('btn-respawn'),
+        btnRestartDeath: $('btn-restart-death'),
+        btnMenu: $('btn-menu'),
+        btnMute: $('btn-mute'),
+        iconVolOn: $('icon-vol-on'),
+        iconVolOff: $('icon-vol-off'),
+        btnHudAutofire: $('btn-hud-autofire'),
+        sensSlider: $('sens-slider'),
+        sensVal: $('sens-val'),
+        toggleAutofire: $('toggle-autofire'),
+        toggleAutofireTxt: $('toggle-autofire-txt'),
+        toggleAimassist: $('toggle-aimassist'),
+        toggleAimassistTxt: $('toggle-aimassist-txt'),
+        portraitOverlay: $('portrait-overlay'),
+        btnPortraitBypass: $('btn-portrait-bypass'),
+        errorBanner: $('error-banner'),
+        errorMessage: $('error-message')
+      };
+
+      let renderer, scene, camera;
+
+      try {
+        renderer = new THREE.WebGLRenderer({
+          canvas: ui.canvas,
+          antialias: true,
+          powerPreference: 'high-performance'
+        });
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, CONFIG.renderer.maxPixelRatio));
+        renderer.setSize(window.innerWidth, window.innerHeight, false);
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        renderer.toneMappingExposure = 1.08;
+        renderer.autoClear = false;
+      } catch (err) {
+        ui.errorMessage.textContent = err && err.message ? err.message : 'Unable to initialize WebGL context.';
+        ui.errorBanner.classList.add('visible');
+        return;
+      }
+
+      scene = new THREE.Scene();
+      scene.fog = new THREE.FogExp2(0x7d9bb5, 0.0085);
+
+      camera = new THREE.PerspectiveCamera(
+        CONFIG.renderer.fovHip,
+        window.innerWidth / Math.max(1, window.innerHeight),
+        CONFIG.renderer.near,
+        CONFIG.renderer.far
+      );
+      camera.rotation.order = 'YXZ';
+
+      // Lightweight 3-point arena lighting (no expensive dynamic shadow maps for 60 FPS mobile)
+      scene.add(new THREE.HemisphereLight(0xdbeafe, 0x3b4252, 1.15));
+      const sun = new THREE.DirectionalLight(0xfff4de, 1.55);
+      sun.position.set(22, 38, 18);
+      scene.add(sun);
+      const fill = new THREE.DirectionalLight(0x7dd3fc, 0.45);
+      fill.position.set(-26, 16, -20);
+      scene.add(fill);
+
+      MapSystem.build(scene, renderer);
+      WeaponSystem.buildViewmodel(camera.aspect);
+      WeaponSystem.initPools(scene);
+      HUDSystem.init(ui);
+
+      function pickSafePlayerSpawn() {
+        const spawns = MapSystem.getSpawnPoints();
+        const bots = AISystem.getActiveBots();
+        let best = spawns[0];
+        let bestDist = -1;
+        for (let i = 0; i < spawns.length; i++) {
+          let minBot = 99;
+          for (let j = 0; j < bots.length; j++) {
+            if (!bots[j].alive) continue;
+            const d = spawns[i].pos.distanceTo(bots[j].pos);
+            if (d < minBot) minBot = d;
+          }
+          if (minBot > bestDist) {
+            bestDist = minBot;
+            best = spawns[i];
+          }
+        }
+        return best;
+      }
+
+      function respawnPlayer(fullReset = false) {
+        const p = state.player;
+        if (fullReset) {
+          state.stats.kills = 0;
+          state.stats.headshots = 0;
+          state.stats.score = 0;
+          state.stats.streak = 0;
+          state.stats.bestStreak = 0;
+          state.stats.deaths = 0;
+          AISystem.resetAllBots();
+          HUDSystem.updateScoreboard();
+        }
+
+        const sp = fullReset ? MapSystem.getSpawnPoints()[0] : pickSafePlayerSpawn();
+        p.pos.copy(sp.pos);
+        p.pos.y = 0.02;
+        p.vel.set(0, 0, 0);
+        p.yaw = sp.yaw;
+        p.pitch = 0;
+        p.roll = 0;
+        p.hp = CONFIG.player.maxHp;
+        p.alive = true;
+        p.crouching = false;
+        p.sliding = false;
+        p.slideTimer = 0;
+        p.sprinting = false;
+        p.height = CONFIG.player.standHeight;
+        p.eyeHeight = CONFIG.player.standEye;
+        p.timeSinceDamage = 99;
+        p.damageFlash = 0;
+        p.flinchPitch = 0;
+        p.flinchRoll = 0;
+        p.spawnProtect = CONFIG.player.spawnProtectTime;
+        p.respawnCountdown = 0;
+
+        ControlsSystem.resetAllInputs();
+        WeaponSystem.resetForRespawn();
+        HUDSystem.clearDamageIndicators();
+        HUDSystem.updateHealth(p.hp);
+        ui.deathOverlay.classList.add('hidden');
+      }
+
+      function onPlayerDamaged(amount, attackerPos, attackerName) {
+        const p = state.player;
+        if (!p.alive || p.spawnProtect > 0 || state.paused) return;
+
+        p.hp = Math.max(0, p.hp - amount);
+        p.timeSinceDamage = 0;
+        p.damageFlash = Math.min(0.85, p.damageFlash + 0.42);
+        p.flinchPitch = Math.min(0.06, p.flinchPitch + 0.028);
+        p.flinchRoll += (Math.random() < 0.5 ? -1 : 1) * 0.032;
+        p.lastKiller = attackerName;
+
+        HUDSystem.updateHealth(p.hp);
+        HUDSystem.addDamageDirection(attackerPos);
+        AudioSystem.playPlayerDamage();
+
+        if (p.hp <= 0) {
+          p.alive = false;
+          p.respawnCountdown = CONFIG.player.autoRespawnDelay;
+          state.stats.deaths += 1;
+          state.stats.streak = 0;
+
+          ControlsSystem.resetAllInputs();
+          if (document.pointerLockElement) document.exitPointerLock();
+
+          HUDSystem.updateScoreboard();
+          HUDSystem.pushKillFeed(attackerName, 'YOU', false, true);
+          AudioSystem.playPlayerDeath();
+
+          ui.deathKillerText.textContent = `ELIMINATED BY ${attackerName}`;
+          ui.deathKills.textContent = state.stats.kills;
+          ui.deathHeadshots.textContent = state.stats.headshots;
+          ui.deathBestStreak.textContent = state.stats.bestStreak;
+          ui.deathOverlay.classList.remove('hidden');
+        }
+      }
+
+      AISystem.init(scene, onPlayerDamaged);
+
+      ControlsSystem.init(ui, {
+        onReload: () => WeaponSystem.startReload(),
+        onWeaponSwap: () => HUDSystem.showToast('SECONDARY ARSENAL COMING IN PHASE 3'),
+        onSlideStart: () => AudioSystem.playSlide(),
+        onPause: () => openSettingsMenu(),
+        onRespawnKey: () => respawnPlayer(false)
+      });
+
+      // Quick Settings & Overlay Controls
+      function syncSettingsUI() {
+        ui.sensVal.textContent = `${CONFIG.controls.userSensitivity.toFixed(1)}x`;
+        ui.toggleAutofire.classList.toggle('on', CONFIG.controls.autoFire);
+        ui.toggleAutofireTxt.textContent = `AUTO-FIRE: ${CONFIG.controls.autoFire ? 'ON' : 'OFF'}`;
+        ui.btnHudAutofire.classList.toggle('on', CONFIG.controls.autoFire);
+        ui.btnHudAutofire.textContent = `AUTO-FIRE: ${CONFIG.controls.autoFire ? 'ON' : 'OFF'}`;
+        ui.toggleAimassist.classList.toggle('on', CONFIG.controls.aimAssist);
+        ui.toggleAimassistTxt.textContent = `AIM ASSIST: ${CONFIG.controls.aimAssist ? 'ON' : 'OFF'}`;
+      }
+
+      function toggleAutoFire() {
+        CONFIG.controls.autoFire = !CONFIG.controls.autoFire;
+        syncSettingsUI();
+        HUDSystem.showToast(`AUTO-FIRE ${CONFIG.controls.autoFire ? 'ENABLED' : 'DISABLED'}`, 1000);
+      }
+
+      function openSettingsMenu() {
+        if (!state.started) return;
+        state.paused = true;
+        ControlsSystem.resetAllInputs();
+        if (document.pointerLockElement) document.exitPointerLock();
+        ui.btnDeploy.textContent = 'RESUME COMBAT';
+        ui.btnRestartMenu.style.display = 'inline-block';
+        ui.startOverlay.classList.remove('hidden');
+      }
+
+      ui.sensSlider.addEventListener('input', (e) => {
+        CONFIG.controls.userSensitivity = parseFloat(e.target.value);
+        syncSettingsUI();
+      });
+      ui.toggleAutofire.addEventListener('click', toggleAutoFire);
+      ui.btnHudAutofire.addEventListener('click', (e) => { e.stopPropagation(); toggleAutoFire(); });
+      ui.toggleAimassist.addEventListener('click', () => {
+        CONFIG.controls.aimAssist = !CONFIG.controls.aimAssist;
+        syncSettingsUI();
+      });
+
+      ui.btnMute.addEventListener('click', (e) => {
+        e.stopPropagation();
+        AudioSystem.unlock();
+        const isMuted = AudioSystem.toggleMute();
+        ui.iconVolOn.style.display = isMuted ? 'none' : 'block';
+        ui.iconVolOff.style.display = isMuted ? 'block' : 'none';
+      });
+
+      ui.btnMenu.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openSettingsMenu();
+      });
+
+      ui.btnDeploy.addEventListener('click', () => {
+        AudioSystem.unlock();
+        state.started = true;
+        state.paused = false;
+        ui.startOverlay.classList.add('hidden');
+        ui.hudLayer.classList.add('active');
+        ControlsSystem.cacheDefaultJoystickPos();
+        if (!state.isTouchDevice) ui.desktopHint.style.display = 'block';
+      });
+
+      ui.btnRestartMenu.addEventListener('click', () => {
+        AudioSystem.unlock();
+        state.paused = false;
+        ui.startOverlay.classList.add('hidden');
+        respawnPlayer(true);
+      });
+
+      ui.btnRespawn.addEventListener('click', () => respawnPlayer(false));
+      ui.btnRestartDeath.addEventListener('click', () => respawnPlayer(true));
+      ui.btnPortraitBypass.addEventListener('click', () => ui.portraitOverlay.classList.add('bypassed'));
+
+      window.addEventListener('resize', () => {
+        const w = window.innerWidth;
+        const h = Math.max(1, window.innerHeight);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, CONFIG.renderer.maxPixelRatio));
+        renderer.setSize(w, h, false);
+        camera.aspect = w / h;
+        camera.updateProjectionMatrix();
+        WeaponSystem.onResize(camera.aspect);
+      });
+
+      syncSettingsUI();
+
+      // Player Physics & Health Regen Step
+      function updatePlayer(dt, ctrl) {
+        const p = state.player;
+        if (p.spawnProtect > 0) p.spawnProtect -= dt;
+        if (p.slideCooldown > 0) p.slideCooldown -= dt;
+        p.damageFlash = Math.max(0, p.damageFlash - dt * 1.9);
+        p.flinchPitch *= Math.exp(-14 * dt);
+        p.flinchRoll *= Math.exp(-12 * dt);
+
+        if (!p.alive) {
+          p.respawnCountdown -= dt;
+          const pct = Math.max(0, p.respawnCountdown / CONFIG.player.autoRespawnDelay) * 100;
+          ui.respawnTimerFill.style.width = `${pct.toFixed(1)}%`;
+          if (p.respawnCountdown <= 0) respawnPlayer(false);
+          return;
+        }
+
+        // Out-of-Combat Health Regeneration
+        p.timeSinceDamage += dt;
+        if (p.hp < CONFIG.player.maxHp && p.timeSinceDamage >= CONFIG.player.regenDelay) {
+          p.hp = Math.min(CONFIG.player.maxHp, p.hp + CONFIG.player.regenRate * dt);
+          HUDSystem.updateHealth(p.hp);
+        }
+
+        // Apply Camera Look
+        p.yaw -= ctrl.lookDeltaX;
+        p.pitch = THREE.MathUtils.clamp(p.pitch - ctrl.lookDeltaY, -CONFIG.player.pitchLimit, CONFIG.player.pitchLimit);
+
+        // Handle Crouch / Slide Transitions
+        if (p.sliding) {
+          p.slideTimer -= dt;
+          if (p.slideTimer <= 0 || !p.grounded) {
+            p.sliding = false;
+            if (!ctrl.crouch && MapSystem.hasStandHeadroom(p.pos.x, p.pos.y, p.pos.z, CONFIG.player.radius, CONFIG.player.standHeight)) {
+              p.crouching = false;
+            }
+          }
+        } else {
+          if (ctrl.crouch) {
+            p.crouching = true;
+          } else if (p.crouching && MapSystem.hasStandHeadroom(p.pos.x, p.pos.y, p.pos.z, CONFIG.player.radius, CONFIG.player.standHeight)) {
+            p.crouching = false;
+          }
+        }
+
+        const wantSprint = ctrl.sprint && !ctrl.ads && !p.crouching && !p.sliding && !WeaponSystem.getState().reloading;
+        p.sprinting = wantSprint;
+
+        // Horizontal Movement Vector
+        const sinY = Math.sin(p.yaw);
+        const cosY = Math.cos(p.yaw);
+        let targetVx = 0;
+        let targetVz = 0;
+
+        if (p.sliding) {
+          const slideT = Math.max(0, p.slideTimer / CONFIG.player.slideDuration);
+          const spd = CONFIG.player.crouchSpeed + (CONFIG.player.slideInitialSpeed - CONFIG.player.crouchSpeed) * slideT;
+          targetVx = p.slideDir.x * spd;
+          targetVz = p.slideDir.z * spd;
+        } else {
+          const moveSpd = (p.crouching
+            ? CONFIG.player.crouchSpeed
+            : (p.sprinting ? CONFIG.player.sprintSpeed : CONFIG.player.walkSpeed)) *
+            (ctrl.ads ? CONFIG.player.adsSpeedMult : 1.0);
+
+          const fwdX = -sinY;
+          const fwdZ = -cosY;
+          const rightX = cosY;
+          const rightZ = -sinY;
+          targetVx = (rightX * ctrl.moveX + fwdX * ctrl.moveY) * moveSpd;
+          targetVz = (rightZ * ctrl.moveX + fwdZ * ctrl.moveY) * moveSpd;
+        }
+
+        const accel = p.grounded ? CONFIG.player.groundAccel : CONFIG.player.airAccel;
+        const blend = Math.min(1, accel * dt / 8);
+        p.vel.x += (targetVx - p.vel.x) * blend;
+        p.vel.z += (targetVz - p.vel.z) * blend;
+
+        // Jump
+        if (ctrl.jump && p.grounded) {
+          if (p.crouching || p.sliding) {
+            p.sliding = false;
+            p.crouching = false;
+            ControlsSystem.setCrouchState(false);
+          }
+          p.vel.y = CONFIG.player.jumpVelocity;
+          p.grounded = false;
+          AudioSystem.playJump();
+        }
+
+        p.height = p.crouching ? CONFIG.player.crouchHeight : CONFIG.player.standHeight;
+        const targetEye = p.crouching ? CONFIG.player.crouchEye : CONFIG.player.standEye;
+        p.eyeHeight += (targetEye - p.eyeHeight) * Math.min(1, dt * 14);
+
+        p.prevGrounded = p.grounded;
+        if (!p.grounded) p.inAirPeakVelY = Math.min(p.inAirPeakVelY, p.vel.y);
+
+        MapSystem.moveAndCollidePlayer(p, dt);
+
+        if (!p.prevGrounded && p.grounded) {
+          if (p.inAirPeakVelY < -4.2) AudioSystem.playLand();
+          p.inAirPeakVelY = 0;
+        }
+
+        // View Bob & Footstep Cadence
+        const hSpeed = Math.hypot(p.vel.x, p.vel.z);
+        if (p.grounded && !p.sliding && hSpeed > 0.6) {
+          const speedRatio = Math.min(1, hSpeed / CONFIG.player.sprintSpeed);
+          p.bobAmount += (speedRatio - p.bobAmount) * Math.min(1, dt * 10);
+          p.bobPhase += dt * (7.5 + speedRatio * 5.2);
+          p.stepAccum += hSpeed * dt;
+          const stepDist = p.sprinting ? 2.55 : 2.1;
+          if (p.stepAccum >= stepDist) {
+            p.stepAccum = 0;
+            AudioSystem.playFootstep(p.sprinting);
+          }
+        } else {
+          p.bobAmount += (0 - p.bobAmount) * Math.min(1, dt * 10);
+        }
+
+        // Camera Pose + Recoil + Dynamic FOV
+        const wState = WeaponSystem.getState();
+        const targetRoll = (p.sliding ? 0.08 : -ctrl.moveX * 0.018) + p.flinchRoll;
+        p.roll += (targetRoll - p.roll) * Math.min(1, dt * 12);
+
+        const eyeBobY = Math.sin(p.bobPhase * 2) * 0.028 * p.bobAmount * (1 - wState.adsAlpha * 0.75);
+        camera.position.set(p.pos.x, p.pos.y + p.eyeHeight + eyeBobY, p.pos.z);
+        camera.rotation.set(
+          THREE.MathUtils.clamp(p.pitch + wState.camRecoilPitch + p.flinchPitch, -CONFIG.player.pitchLimit, CONFIG.player.pitchLimit),
+          p.yaw + wState.camRecoilYaw,
+          p.roll
+        );
+
+        const targetFov =
+          THREE.MathUtils.lerp(CONFIG.renderer.fovHip, CONFIG.renderer.fovAds, wState.adsAlpha) +
+          (p.sliding ? CONFIG.renderer.fovSlideBoost : (p.sprinting ? CONFIG.renderer.fovSprintBoost : 0));
+        if (Math.abs(camera.fov - targetFov) > 0.05) {
+          camera.fov += (targetFov - camera.fov) * Math.min(1, dt * 11);
+          camera.updateProjectionMatrix();
+        }
+      }
+
+      // 60 FPS Main Frame Loop
+      let lastTime = performance.now();
+      let fpsTimer = 0;
+
+      function animate(now) {
+        requestAnimationFrame(animate);
+        const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+        lastTime = now;
+
+        state.fpsSmoothed = state.fpsSmoothed * 0.92 + (1 / dt) * 0.08;
+        fpsTimer += dt;
+        if (fpsTimer >= 0.25) {
+          fpsTimer = 0;
+          HUDSystem.updateFps(state.fpsSmoothed);
+        }
+
+        if (state.started && !state.paused) {
+          state.time += dt;
+          const ctrl = ControlsSystem.sampleMovementAndLook();
+          updatePlayer(dt, ctrl);
+
+          if (state.player.alive) {
+            WeaponSystem.update(dt, ctrl, camera);
+            MapSystem.updateStations(dt, state.player.pos, () => WeaponSystem.refillReserveAmmo());
+          } else {
+            WeaponSystem.updateFX(dt);
+          }
+
+          AISystem.update(dt);
+          HUDSystem.updateDamageVisuals(dt);
+          HUDSystem.updateMinimap(dt);
+          HUDSystem.updateCompass(state.player.yaw);
+          HUDSystem.updateStance(state.player);
+        } else if (!state.started) {
+          // Gentle live arena overview camera behind start menu
+          const t = now * 0.00018;
+          camera.position.set(Math.sin(t) * 18, 9.5, Math.cos(t) * 15);
+          camera.lookAt(0, 2.0, 0);
+        }
+
+        renderer.clear();
+        renderer.render(scene, camera);
+        if (state.started && state.player.alive) {
+          renderer.clearDepth();
+          renderer.render(WeaponSystem.getViewmodelScene(), WeaponSystem.getViewmodelCamera());
+        }
+      }
+
+      requestAnimationFrame(animate);
+    })();
+  </script>
+</body>
+</html>
